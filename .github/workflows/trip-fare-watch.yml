@@ -2,6 +2,11 @@ name: Trip Fare Watch
 
 on:
   workflow_dispatch:
+    inputs:
+      smoke_route:
+        description: "Optional IATA pair, e.g. TNA-XNN, to verify one departure date"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -21,6 +26,7 @@ jobs:
       - name: Expand travel dates and routes
         id: routes
         env:
+          SMOKE_ROUTE: ${{ inputs.smoke_route }}
           FLIGHT_WATCH_PLAN: ${{ vars.FLIGHT_WATCH_PLAN }}
         run: |
           python3 - <<'PY'
@@ -56,6 +62,16 @@ jobs:
                   })
                   date_count += len(dates)
 
+          smoke_route = os.environ['SMOKE_ROUTE'].strip().upper()
+          if smoke_route:
+              routes = [route for route in routes
+                        if f"{route['origin']}-{route['destination']}" == smoke_route]
+              if not routes:
+                  raise SystemExit('No upcoming departures match the smoke-test route.')
+              routes = routes[:1]
+              routes[0]['dates'] = routes[0]['dates'].split(',')[0]
+              date_count = 1
+
           print(f'{len(routes)} routes, {date_count} route/date pairs')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               print(f'count={len(routes)}', file=output)
@@ -67,7 +83,7 @@ jobs:
     if: needs.plan.outputs.count != '0'
     name: ${{ matrix.origin }} → ${{ matrix.destination }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -93,11 +109,17 @@ jobs:
           DEPART_DATES: ${{ matrix.dates }}
         run: |
           echo "Checking $FROM_CODE → $TO_CODE on $DEPART_DATES"
-          python scripts/build_config.py \
-            --from-code "$FROM_CODE" --from-name "$FROM_NAME" \
-            --to-code "$TO_CODE" --to-name "$TO_NAME" \
-            --dates "$DEPART_DATES" --platforms fliggy,tuniu,qunar,tongcheng
-          python main.py --once
+          for platform in qunar tongcheng fliggy tuniu; do
+            echo "::group::$platform"
+            python scripts/build_config.py \
+              --from-code "$FROM_CODE" --from-name "$FROM_NAME" \
+              --to-code "$TO_CODE" --to-name "$TO_NAME" \
+              --dates "$DEPART_DATES" --platforms "$platform"
+            if ! timeout --kill-after=10s 210s python main.py --once; then
+              echo "::warning::$platform ended early. See the platform log."
+            fi
+            echo '::endgroup::'
+          done
       - name: Summarize fares found
         run: |
           python - <<'PY'
