@@ -1,0 +1,124 @@
+name: Trip Fare Watch
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trip-fare-watch
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Prepare routes
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.routes.outputs.matrix }}
+      count: ${{ steps.routes.outputs.count }}
+    steps:
+      - name: Expand travel dates and routes
+        id: routes
+        env:
+          FLIGHT_WATCH_PLAN: ${{ vars.FLIGHT_WATCH_PLAN }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from datetime import date, datetime, timedelta, timezone
+          from itertools import product
+
+          raw_plan = os.environ['FLIGHT_WATCH_PLAN']
+          if not raw_plan:
+              raise SystemExit('Set the FLIGHT_WATCH_PLAN repository variable before running.')
+
+          plan = json.loads(raw_plan)
+          today = datetime.now(timezone(timedelta(hours=8))).date()
+          routes = []
+          date_count = 0
+          for window in plan['windows']:
+              start = max(today, date.fromisoformat(window['start']))
+              end = date.fromisoformat(window['end'])
+              dates = [
+                  (start + timedelta(days=offset)).isoformat()
+                  for offset in range((end - start).days + 1)
+              ]
+              if not dates:
+                  continue
+              for origin, destination in product(window['from'], window['to']):
+                  routes.append({
+                      'origin': origin,
+                      'origin_name': plan['airports'][origin],
+                      'destination': destination,
+                      'destination_name': plan['airports'][destination],
+                      'dates': ','.join(dates),
+                  })
+                  date_count += len(dates)
+
+          print(f'{len(routes)} routes, {date_count} route/date pairs')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print(f'count={len(routes)}', file=output)
+              print('matrix=' + json.dumps({'include': routes}), file=output)
+          PY
+
+  monitor:
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    name: ${{ matrix.origin }} → ${{ matrix.destination }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install chromium --with-deps
+      - name: Check fares
+        env:
+          FROM_CODE: ${{ matrix.origin }}
+          FROM_NAME: ${{ matrix.origin_name }}
+          TO_CODE: ${{ matrix.destination }}
+          TO_NAME: ${{ matrix.destination_name }}
+          DEPART_DATES: ${{ matrix.dates }}
+        run: |
+          echo "Checking $FROM_CODE → $TO_CODE on $DEPART_DATES"
+          python scripts/build_config.py \
+            --from-code "$FROM_CODE" --from-name "$FROM_NAME" \
+            --to-code "$TO_CODE" --to-name "$TO_NAME" \
+            --dates "$DEPART_DATES" --platforms fliggy,tuniu,qunar,tongcheng
+          python main.py --once
+      - name: Summarize fares found
+        run: |
+          python - <<'PY'
+          import os
+          import sqlite3
+
+          with sqlite3.connect('data/prices.db') as db:
+              fares = db.execute('''
+                  SELECT depart_date, platform, MIN(price)
+                  FROM flight_prices
+                  GROUP BY depart_date, platform
+                  ORDER BY depart_date, MIN(price)
+              ''').fetchall()
+
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              if fares:
+                  print('| Date | Platform | Lowest fare (CNY) |', file=summary)
+                  print('| --- | --- | ---: |', file=summary)
+                  for departure, platform, price in fares:
+                      print(f'| {departure} | {platform} | {price:.0f} |', file=summary)
+              else:
+                  print('No fares were returned for this route. See the Check fares log.', file=summary)
+          print(f'{len(fares)} platform/date quotes')
+          PY
