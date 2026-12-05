@@ -1,6 +1,8 @@
 name: Trip Fare Watch
 
 on:
+  schedule:
+    - cron: '17 1 * * *' # 09:17 Taipei time
   workflow_dispatch:
     inputs:
       smoke_route:
